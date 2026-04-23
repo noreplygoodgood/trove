@@ -1,0 +1,92 @@
+import { NextResponse, type NextRequest } from 'next/server'
+import { createServerClient } from '@supabase/ssr'
+
+export async function middleware(request: NextRequest) {
+  let supabaseResponse = NextResponse.next({ request })
+
+  const supabase = createServerClient(
+    process.env.NEXT_PUBLIC_SUPABASE_URL!,
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
+    {
+      cookies: {
+        getAll() {
+          return request.cookies.getAll()
+        },
+        // @supabase/ssr ≥ 0.5 passes a second `headers` arg with cache-control
+        // directives.  We must forward them on the response so CDNs never cache
+        // a session-refresh response and serve one user's token to another.
+        setAll(cookiesToSet, headers) {
+          // 1. Stamp the updated cookies onto the cloned request so downstream
+          //    middleware / server components see them in the same cycle.
+          cookiesToSet.forEach(({ name, value }) =>
+            request.cookies.set(name, value)
+          )
+
+          // 2. Rebuild the response with the mutated request.
+          supabaseResponse = NextResponse.next({ request })
+
+          // 3. Write cookies onto the outgoing response.
+          cookiesToSet.forEach(({ name, value, options }) =>
+            supabaseResponse.cookies.set(name, value, options)
+          )
+
+          // 4. Forward the no-cache / no-store headers when present.
+          if (headers) {
+            Object.entries(headers).forEach(([key, value]) =>
+              supabaseResponse.headers.set(key, value)
+            )
+          }
+        },
+      },
+    }
+  )
+
+  const pathname = request.nextUrl.pathname
+
+  // ── Public routes — skip auth check entirely ──────────────────────────────
+  if (
+    pathname.startsWith('/share/') ||
+    pathname.startsWith('/auth/') ||
+    pathname === '/login'
+  ) {
+    return supabaseResponse
+  }
+
+  // ── Protected routes — verify session ─────────────────────────────────────
+  // getUser() validates the JWT against the Supabase Auth server (not just
+  // from the cookie), so it's trustworthy for access control.
+  let user = null
+  try {
+    const { data } = await supabase.auth.getUser()
+    user = data.user
+  } catch (err) {
+    // A transient network error contacting Supabase Auth should not lock the
+    // user out. Log it and redirect to login so they can try again.
+    console.error('[DAM middleware] supabase.auth.getUser() threw:', err)
+  }
+
+  if (!user) {
+    const url = request.nextUrl.clone()
+    url.pathname = '/login'
+    // Preserve the intended destination so we can redirect back after login.
+    if (pathname !== '/') {
+      url.searchParams.set('next', pathname)
+    }
+    return NextResponse.redirect(url)
+  }
+
+  return supabaseResponse
+}
+
+export const config = {
+  matcher: [
+    /*
+     * Run on all paths except:
+     *   _next/static  — bundled JS/CSS
+     *   _next/image   — image optimisation API
+     *   favicon.ico
+     *   Static image files served directly
+     */
+    '/((?!_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)',
+  ],
+}
